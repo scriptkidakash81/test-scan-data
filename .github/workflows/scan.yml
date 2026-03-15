@@ -1,0 +1,267 @@
+name: Data Analysis Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      attempts:
+        description: 'Number of sequences to process'
+        required: true
+        default: '100000'
+        type: string
+      words:
+        description: 'Sequence length'
+        required: false
+        default: '12'
+        type: choice
+        options: ['12', '15', '18', '21', '24']
+      deep:
+        description: 'Deep pattern derivation'
+        required: false
+        default: false
+        type: boolean
+
+  # Twice daily
+  schedule:
+    - cron: '0 8 * * *'
+    - cron: '0 20 * * *'
+
+concurrency:
+  group: data-scan
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    if: github.repository_owner == github.actor || github.event_name == 'schedule'
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install cryptography
+
+      # Cache imported DB + filter. Rotates weekly for fresh data.
+      - name: Compute cache key
+        id: week
+        run: echo "key=$(date +%Y-W%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached data
+        id: cache-db
+        uses: actions/cache@v4
+        with:
+          path: |
+            records.db
+            records.bloom
+          key: data-${{ steps.week.outputs.key }}
+
+      # Download + import on cache miss
+      - name: Fetch and import data
+        if: steps.cache-db.outputs.cache-hit != 'true'
+        run: |
+          echo "Fetching latest dataset..."
+
+          wget -q --show-progress -O data.tsv.gz \
+            "http://addresses.loyce.club/blockchair_bitcoin_addresses_and_balance_LATEST.tsv.gz"
+          echo ""
+          ls -lh data.tsv.gz
+
+          echo "Decompressing..."
+          gunzip -f data.tsv.gz
+          ls -lh data.tsv
+
+          echo "Importing..."
+          python import_data.py --tsv data.tsv --db records.db --bloom records.bloom
+
+          rm -f data.tsv
+          echo "Cleanup done"
+          ls -lh records.db records.bloom
+
+      - name: Verify data
+        run: |
+          ls -lh records.db records.bloom
+          python -c "
+          import sqlite3
+          conn = sqlite3.connect('records.db')
+          count = conn.execute('SELECT COUNT(*) FROM records').fetchone()[0]
+          print(f'DB OK: {count:,} records')
+          conn.close()
+          "
+
+      - name: Run scan
+        id: scan
+        run: |
+          ATTEMPTS="${{ github.event.inputs.attempts || '100000' }}"
+          WORDS="${{ github.event.inputs.words || '12' }}"
+          DEEP="${{ github.event.inputs.deep || 'false' }}"
+
+          DEEP_FLAG=""
+          if [ "$DEEP" = "true" ]; then
+            DEEP_FLAG="--deep"
+          fi
+
+          echo "Config: $ATTEMPTS sequences, $WORDS words, deep=$DEEP"
+          echo "================================================"
+
+          python scanner.py \
+            --attempts "$ATTEMPTS" \
+            --words "$WORDS" \
+            --threads 2 \
+            --batch-log 10000 \
+            $DEEP_FLAG 2>&1 | tee scan_output.txt
+
+          SPEED=$(grep -oP 'Speed\s*:\s*\K[0-9,]+\.[0-9]+' scan_output.txt | tail -1 || echo "N/A")
+          echo "speed=$SPEED" >> "$GITHUB_OUTPUT"
+
+          SCAN_TIME=$(grep -oP 'Time\s*:\s*\K[0-9]+\.[0-9]+s' scan_output.txt | tail -1 || echo "N/A")
+          echo "scan_time=$SCAN_TIME" >> "$GITHUB_OUTPUT"
+
+          if [ -f results.csv ]; then
+            MATCH_COUNT=$(wc -l < results.csv)
+            MATCH_COUNT=$((MATCH_COUNT - 1))
+            if [ "$MATCH_COUNT" -gt 0 ]; then
+              echo "results_found=true" >> "$GITHUB_OUTPUT"
+              echo "result_count=$MATCH_COUNT" >> "$GITHUB_OUTPUT"
+            else
+              echo "results_found=false" >> "$GITHUB_OUTPUT"
+              echo "result_count=0" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "results_found=false" >> "$GITHUB_OUTPUT"
+            echo "result_count=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Encrypt results
+        if: steps.scan.outputs.results_found == 'true'
+        env:
+          ENCRYPT_KEY: ${{ secrets.ENCRYPT_KEY }}
+        run: |
+          python encrypt_results.py encrypt \
+            --key "$ENCRYPT_KEY" \
+            --input results.csv \
+            --output results_encrypted.bin
+          rm -f results.csv
+
+      - name: Upload encrypted results
+        if: steps.scan.outputs.results_found == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ github.run_number }}
+          path: results_encrypted.bin
+          retention-days: 90
+
+      - name: Upload scan log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: log-${{ github.run_number }}
+          path: scan_log.csv
+          retention-days: 30
+
+      - name: Send notification
+        if: always()
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: |
+          if [ -z "$TG_BOT_TOKEN" ] || [ -z "$TG_CHAT_ID" ]; then
+            echo "Notification not configured, skipping"
+            exit 0
+          fi
+
+          ATTEMPTS="${{ github.event.inputs.attempts || '100000' }}"
+          RESULTS="${{ steps.scan.outputs.result_count || '0' }}"
+          SPEED="${{ steps.scan.outputs.speed || 'N/A' }}"
+          SCAN_TIME="${{ steps.scan.outputs.scan_time || 'N/A' }}"
+          STATUS="${{ job.status }}"
+          RUN_URL="https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+          if [ "$STATUS" = "success" ]; then
+            STATUS_EMOJI="✅"
+          elif [ "$STATUS" = "failure" ]; then
+            STATUS_EMOJI="❌"
+          else
+            STATUS_EMOJI="⚠️"
+          fi
+
+          if [ "$RESULTS" -gt 0 ] 2>/dev/null; then
+            RESULT_LINE="🔥 *RESULTS FOUND: ${RESULTS}* 🔥"
+            RESULT_DETAIL="
+          ⚡ Encrypted results uploaded
+          📥 Download: [Run](${RUN_URL})"
+          else
+            RESULT_LINE="Results: 0"
+            RESULT_DETAIL=""
+          fi
+
+          MSG="${STATUS_EMOJI} *Scan Report*
+
+          📊 *Summary*
+          • Sequences: ${ATTEMPTS}
+          • Speed: ${SPEED} seq/s
+          • Time: ${SCAN_TIME}
+          • ${RESULT_LINE}${RESULT_DETAIL}
+
+          🔗 [View](${RUN_URL})"
+
+          curl -s -X POST \
+            "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+            -d "chat_id=${TG_CHAT_ID}" \
+            -d "text=${MSG}" \
+            -d "parse_mode=Markdown" \
+            -d "disable_web_page_preview=true" \
+            > /dev/null
+
+          echo "Notification sent"
+
+          if [ -f results_encrypted.bin ]; then
+            curl -s -X POST \
+              "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendDocument" \
+              -F "chat_id=${TG_CHAT_ID}" \
+              -F "document=@results_encrypted.bin" \
+              -F "caption=🔐 Encrypted results (Run #${{ github.run_number }})" \
+              > /dev/null
+          fi
+
+          if [ -f scan_log.csv ]; then
+            curl -s -X POST \
+              "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendDocument" \
+              -F "chat_id=${TG_CHAT_ID}" \
+              -F "document=@scan_log.csv" \
+              -F "caption=📋 Log (Run #${{ github.run_number }})" \
+              > /dev/null
+          fi
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "## Scan Results" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- Sequences: ${{ github.event.inputs.attempts || '100000' }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Speed: ${{ steps.scan.outputs.speed || 'N/A' }} seq/s" >> $GITHUB_STEP_SUMMARY
+          echo "- Time: ${{ steps.scan.outputs.scan_time || 'N/A' }}" >> $GITHUB_STEP_SUMMARY
+          if [ "${{ steps.scan.outputs.results_found }}" = "true" ]; then
+            echo "- **RESULTS: ${{ steps.scan.outputs.result_count }}**" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "- No results" >> $GITHUB_STEP_SUMMARY
+          fi
+
+      - name: Cleanup
+        if: always()
+        run: |
+          rm -f records.db records.bloom results.csv
+          rm -f results_encrypted.bin scan_output.txt
+          echo "Cleanup complete"
