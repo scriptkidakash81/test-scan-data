@@ -262,6 +262,6 @@ jobs:
       - name: Cleanup
         if: always()
         run: |
-          rm -f records.db records.bloom results.csv
-          rm -f results_encrypted.bin scan_output.txt
+          # Keep records.db and records.bloom — cache saves them in post-job hook
+          rm -f results.csv results_encrypted.bin scan_output.txt
           echo "Cleanup complete"
